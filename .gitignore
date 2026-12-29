@@ -1,0 +1,24 @@
+# Executables and local builds
+/correctness_test/test_sampling_correctness
+/performance/benchmark_ioas
+*.exe
+*.o
+*.obj
+*.out
+*.dSYM/
+/build/
+
+# Optional benchmark inputs, local archives and logs
+/dataset/BTC.csv
+/dataset/renfe.csv
+/dataset/taxi.csv
+/dataset/*.zip
+/dataset/*.gz
+*.log
+/results/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

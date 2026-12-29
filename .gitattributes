@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.sh text eol=lf
+# Preserve the exact bytes of the distributed datasets across platforms.
+*.csv -text
