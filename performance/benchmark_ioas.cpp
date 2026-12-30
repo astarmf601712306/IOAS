@@ -3,6 +3,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "../include/irs/common/types.hpp"
+#include "../include/irs/baselines/weighted_firas.hpp"
 #include "../include/irs/indexes/interval_tree_uniform.hpp"
 #include "../include/irs/indexes/interval_tree_weighted.hpp"
 #include "../include/irs/indexes/ours_ioas_pure.hpp"
@@ -46,11 +48,26 @@ struct Options {
     bool run_dynamic = false;
     bool validate_dynamic = false;
     bool dynamic_seed_set = false;
+    bool uniform_queries = false;
+    bool build_only = false;
+    double alpha_scale = 1.0;
+    std::string fare_file;
+    std::string csv_file;
+    std::vector<std::string> methods;
     unsigned int extent_sample_size = 1000;
     unsigned int dynamic_sample_size = 1000;
     std::uint64_t dynamic_seed = 0;
     std::vector<unsigned int> sizes = {10, 100, 500, 1000, 5000, 10000};
     std::vector<double> extent_values = {0.001, 0.003, 0.01, 0.03, 0.1};
+
+    bool selected(std::string_view method) const {
+        if (!methods.empty()) {
+            return std::find(methods.begin(), methods.end(), method) != methods.end();
+        }
+        if (method == "Ours-UIRS") return show_uniform;
+        if (method == "Ours-IOAS-Pure") return show_pure;
+        return method != "Weighted-FIRAS";
+    }
 };
 
 void print_help() {
@@ -72,6 +89,14 @@ void print_help() {
         "  --full                 Enable both the extent sweep and dynamic workload\n"
         "  --show-uniform         Include Ours-UIRS\n"
         "  --show-pure            Include Ours-IOAS-Pure\n"
+        "  --methods=NAME,...     Select static methods by exact name:\n"
+        "                         Ours-IOAS, IT-Direct, Ours-Scan, Ours-WIRS,\n"
+        "                         Weighted-FIRAS, Ours-UIRS, Ours-IOAS-Pure\n"
+        "  --query-placement=MODE interval-left (default) or uniform-nonempty\n"
+        "  --alpha-scale=THETA    Multiply synthetic alpha by THETA > 0 (default 1)\n"
+        "  --fare-file=PATH       Taxis only: aligned start,end,raw_fare rows\n"
+        "  --build-only           Measure static construction only, repeat times\n"
+        "  --csv=PATH             Write static rounds to a new CSV file\n"
         "  --help                 Show this help and exit\n"
         "Counts must be positive except for warmup. Fractions must be in (0, 1].\n";
 }
@@ -149,7 +174,31 @@ Options parse_options(int argc, char** argv) {
         } else if (name == "--dynamic-seed") {
             opt.dynamic_seed = parse_integer<std::uint64_t>(name, value, 0);
             opt.dynamic_seed_set = true;
-        } else if (arg == "--show-uniform") opt.show_uniform = true;
+        } else if (name == "--methods") {
+            opt.methods = parse_list<std::string>(value, [](std::string_view item) {
+                const auto method = trim(item);
+                if (method != "Ours-IOAS" && method != "IT-Direct" && method != "Ours-Scan" &&
+                    method != "Ours-WIRS" && method != "Weighted-FIRAS" &&
+                    method != "Ours-UIRS" && method != "Ours-IOAS-Pure") {
+                    throw std::invalid_argument("Unknown static method '" + std::string(method) + "'.");
+                }
+                return std::string(method);
+            });
+        } else if (name == "--query-placement") {
+            if (value != "interval-left" && value != "uniform-nonempty") {
+                throw std::invalid_argument("Expected interval-left or uniform-nonempty.");
+            }
+            opt.uniform_queries = value == "uniform-nonempty";
+        } else if (name == "--alpha-scale") {
+            if (!parse_number(value, opt.alpha_scale) || !std::isfinite(opt.alpha_scale) ||
+                opt.alpha_scale <= 0) {
+                throw std::invalid_argument("--alpha-scale requires a finite positive value.");
+            }
+        } else if (name == "--fare-file" || name == "--csv") {
+            if (value.empty()) throw std::invalid_argument(name + " requires a path.");
+            (name == "--csv" ? opt.csv_file : opt.fare_file) = value;
+        } else if (arg == "--build-only") opt.build_only = true;
+        else if (arg == "--show-uniform") opt.show_uniform = true;
         else if (arg == "--show-pure") opt.show_pure = true;
         else if (arg == "--run-extent-sweep") opt.run_extent_sweep = true;
         else if (arg == "--run-dynamic") opt.run_dynamic = true;
@@ -163,6 +212,18 @@ Options parse_options(int argc, char** argv) {
     }
     if (opt.validate_dynamic && !opt.run_dynamic) {
         throw std::invalid_argument("--validate-dynamic requires --run-dynamic or --full.");
+    }
+    if (!opt.methods.empty() && (opt.show_uniform || opt.show_pure)) {
+        throw std::invalid_argument("List optional methods directly in --methods.");
+    }
+    if (opt.build_only && (opt.run_dynamic || opt.run_extent_sweep)) {
+        throw std::invalid_argument("--build-only cannot be combined with other sweeps.");
+    }
+    if (!opt.fare_file.empty() && (opt.dataset != 4 || opt.alpha_scale != 1.0)) {
+        throw std::invalid_argument("--fare-file requires --dataset=4 and unscaled weights.");
+    }
+    if (!opt.csv_file.empty() && std::filesystem::exists(opt.csv_file)) {
+        throw std::invalid_argument("Output file already exists: " + opt.csv_file);
     }
     return opt;
 }
@@ -185,13 +246,41 @@ std::string dataset_name(int dataset) {
     return "Unknown";
 }
 
-std::vector<Interval> load_intervals(int dataset, unsigned int& domain_size) {
-    const std::string path = dataset_file(dataset);
+// Match retained rows before shifting the time origin. Checking just the
+// number of fares would silently accept reordered trips.
+double read_fare(std::istream& fares, std::uint64_t l, std::uint64_t r, std::size_t row) {
+    std::string line;
+    if (!std::getline(fares, line)) {
+        throw std::runtime_error("Missing fare at retained row " + std::to_string(row));
+    }
+    const auto first = line.find(',');
+    const auto last = line.rfind(',');
+    const std::string_view text(line);
+    std::uint64_t start, end;
+    double fare;
+    if (first == last || !parse_number(text.substr(0, first), start) ||
+        !parse_number(text.substr(first + 1, last - first - 1), end) ||
+        !parse_number(text.substr(last + 1), fare) || !std::isfinite(fare) ||
+        fare < 0 || start != l || end != r) {
+        throw std::runtime_error("Invalid or misaligned fare at retained row " + std::to_string(row));
+    }
+    return fare;
+}
+
+std::vector<Interval> load_intervals(const Options& opt, unsigned int& domain_size,
+                                     std::vector<double>& alpha) {
+    const std::string path = dataset_file(opt.dataset);
     std::ifstream in(path);
     if (!in) {
         throw std::runtime_error("Failed to open dataset file: " + path);
     }
 
+    std::ifstream fares;
+    long double fare_sum = 0;
+    if (!opt.fare_file.empty()) {
+        fares.open(opt.fare_file);
+        if (!fares) throw std::runtime_error("Failed to open fare file: " + opt.fare_file);
+    }
     std::vector<Interval> intervals;
     std::string line;
     std::size_t line_number = 0;
@@ -208,6 +297,10 @@ std::vector<Interval> load_intervals(int dataset, unsigned int& domain_size) {
                 " must contain exactly two nonnegative decimal integers (uint64), start,end.");
         }
         if (l >= r) continue;
+        if (fares.is_open()) {
+            alpha.push_back(read_fare(fares, l, r, intervals.size() + 1));
+            fare_sum += alpha.back();
+        }
         if (intervals.empty()) origin = min_v = l;
         min_v = std::min(min_v, l);
         max_v = std::max(max_v, r);
@@ -226,6 +319,16 @@ std::vector<Interval> load_intervals(int dataset, unsigned int& domain_size) {
     if (intervals.empty()) {
         throw std::runtime_error("Dataset contains no valid intervals: " + path);
     }
+    if (fares.is_open()) {
+        if (std::getline(fares, line) || fares.bad()) {
+            throw std::runtime_error("Extra fare rows or read error in " + opt.fare_file);
+        }
+        const long double mean = fare_sum / alpha.size();
+        if (!(mean > 0) || !std::isfinite(mean)) {
+            throw std::runtime_error("Mean fare must be finite and positive.");
+        }
+        for (auto& a : alpha) a = static_cast<double>(a / (2 * mean));
+    }
     const int shift = static_cast<int>(origin - min_v);
     for (auto& x : intervals) {
         x.first += shift;
@@ -235,11 +338,11 @@ std::vector<Interval> load_intervals(int dataset, unsigned int& domain_size) {
     return intervals;
 }
 
-std::vector<double> make_alpha(std::size_t n) {
+std::vector<double> make_alpha(std::size_t n, double scale) {
     std::mt19937 gen(5489u);
     std::uniform_real_distribution<double> dist(std::numeric_limits<double>::min(), 1.0);
     std::vector<double> w(n);
-    for (double& x : w) x = dist(gen);
+    for (double& x : w) x = scale * dist(gen);
     return w;
 }
 
@@ -252,28 +355,66 @@ std::vector<double> make_beta(const std::vector<Interval>& intervals) {
     return w;
 }
 
-std::vector<Query> make_queries(const std::vector<Interval>& intervals,
-                                unsigned int domain_size,
-                                int query_count,
-                                double extent) {
+struct QueryBatch {
+    double extent;
+    std::vector<Query> queries;
+    std::uint64_t attempts = 0;
+    std::uint64_t overlaps = 0;
+    std::uint64_t hash = 0;
+};
+
+std::uint64_t mix_checksum(std::uint64_t h, unsigned int x);
+
+QueryBatch make_queries(const std::vector<Interval>& intervals, unsigned int domain_size,
+                        const Options& opt, double extent) {
     if (intervals.empty()) {
         throw std::runtime_error("Cannot generate queries for an empty dataset.");
     }
     std::mt19937 gen(5489u);
     std::uniform_int_distribution<std::size_t> pick(0, intervals.size() - 1);
-    std::vector<Query> queries;
-    queries.reserve(query_count);
+    QueryBatch batch{extent, {}};
+    batch.queries.reserve(opt.queries);
     const unsigned int width = static_cast<unsigned int>(domain_size * extent);
-    for (int i = 0; i < query_count; ++i) {
-        const auto& x = intervals[pick(gen)];
-        const unsigned int l = static_cast<unsigned int>(std::max(0, x.first));
+    // Independent of the measured indexes. Count closed overlaps as
+    // (# starts <= right) - (# ends < left), including endpoint contact.
+    std::vector<int> starts, ends;
+    if (opt.uniform_queries) {
+        starts.reserve(intervals.size());
+        ends.reserve(intervals.size());
+        for (const auto& x : intervals) {
+            starts.push_back(x.first);
+            ends.push_back(x.second);
+        }
+        std::sort(starts.begin(), starts.end());
+        std::sort(ends.begin(), ends.end());
+    }
+    std::uniform_int_distribution<unsigned int> left(0, domain_size - width);
+    const auto budget = std::max<std::uint64_t>(10000000, 100ull * opt.queries);
+    while (batch.queries.size() < static_cast<std::size_t>(opt.queries)) {
+        if (++batch.attempts > budget) {
+            throw std::runtime_error("Uniform query proposal budget exhausted.");
+        }
+        const unsigned int l = opt.uniform_queries ? left(gen) : intervals[pick(gen)].first;
         if (width > static_cast<unsigned int>(std::numeric_limits<int>::max()) - l) {
             throw std::runtime_error("Query right endpoint exceeds INT_MAX. Reduce the extent "
                                      "or rescale the dataset coordinates.");
         }
-        queries.push_back({l, l + width});
+        const unsigned int r = l + width;
+        if (opt.uniform_queries) {
+            const auto begun = std::upper_bound(starts.begin(), starts.end(), int(r)) - starts.begin();
+            const auto ended = std::lower_bound(ends.begin(), ends.end(), int(l)) - ends.begin();
+            if (begun == ended) continue;
+            batch.overlaps += begun - ended;
+        }
+        batch.queries.emplace_back(l, r);
+        batch.hash = mix_checksum(mix_checksum(batch.hash, l), r);
     }
-    return queries;
+    if (opt.uniform_queries) {
+        std::cout << "Uniform nonempty queries | extent=" << extent
+                  << " | attempts=" << batch.attempts << " | mean_overlap="
+                  << std::setprecision(12) << double(batch.overlaps) / opt.queries << "\n";
+    }
+    return batch;
 }
 
 std::uint64_t mix_checksum(std::uint64_t h, unsigned int x) {
@@ -621,97 +762,136 @@ void run_dynamic_workload(const Options& opt,
     }
 }
 
-template <class Tree, class BuildFn, class SampleFn>
-void benchmark_row(const std::string& name,
-                   const Options& opt,
-                   BuildFn&& build,
-                   SampleFn&& sample,
-                   const std::vector<Query>& queries) {
-    const auto b0 = Clock::now();
-    std::unique_ptr<Tree> tree = build();
-    const auto b1 = Clock::now();
-    const double build_ms = std::chrono::duration<double, std::milli>(b1 - b0).count();
-    const double mem_mb = static_cast<double>(tree->get_byte_size()) / (1024.0 * 1024.0);
+// A single loop handles both static sweeps. All methods see the same immutable
+// batches, and only one index is resident at a time.
+struct StaticResults {
+    std::ofstream csv;
+    double alpha_mean = 0;
 
-    std::vector<double> times;
-    std::uint64_t checksum = 0;
-    std::vector<unsigned int> out;
-    for (unsigned int t : opt.sizes) {
-        for (int w = 0; w < opt.warmup; ++w) {
-            for (const auto& q : queries) sample(*tree, q, t, out);
-        }
-        double total_ms = 0.0;
-        for (int r = 0; r < opt.repeat; ++r) {
-            const auto q0 = Clock::now();
-            for (const auto& q : queries) {
-                sample(*tree, q, t, out);
-                for (unsigned int id : out) checksum = mix_checksum(checksum, id);
-            }
-            const auto q1 = Clock::now();
-            total_ms += std::chrono::duration<double, std::milli>(q1 - q0).count();
-        }
-        const double query_us =
-            queries.empty()
-                ? 0.0
-                : 1000.0 * total_ms /
-                      (static_cast<double>(std::max(1, opt.repeat)) *
-                       static_cast<double>(queries.size()));
-        times.push_back(query_us);
+    StaticResults(const Options& opt, const std::vector<double>& alpha) {
+        if (opt.csv_file.empty()) return;
+        alpha_mean = static_cast<double>(
+            std::accumulate(alpha.begin(), alpha.end(), 0.0L) / alpha.size());
+        csv.open(opt.csv_file);
+        if (!csv) throw std::runtime_error("Cannot create output file: " + opt.csv_file);
+        csv.exceptions(std::ios::badbit | std::ios::failbit);
+        csv << std::setprecision(16)
+            << "dataset,method,sweep,t,extent,queries,attempts,query_hash,placement,"
+               "alpha_scale,alpha_mean,alpha_source,build_ms,index_bytes,query_us,"
+               "samples,round,warmup,repeat,query_seed,mean_overlap\n";
     }
 
-    global_sink ^= checksum;
-    std::cout << std::left << std::setw(42) << name
-              << std::right << std::setw(12) << std::fixed << std::setprecision(2) << build_ms
-              << std::setw(12) << std::setprecision(2) << mem_mb;
-    for (double x : times) std::cout << std::setw(12) << std::setprecision(2) << x;
-    std::cout << "  0x" << std::hex << std::uppercase << checksum << std::dec << "\n";
-}
-
-template <class Tree, class BuildFn, class SampleFn>
-void benchmark_extent_row(const std::string& name,
-                          const Options& opt,
-                          BuildFn&& build,
-                          SampleFn&& sample,
-                          const std::vector<std::pair<double, std::vector<Query>>>& extent_queries) {
-    const auto b0 = Clock::now();
-    std::unique_ptr<Tree> tree = build();
-    const auto b1 = Clock::now();
-    const double build_ms = std::chrono::duration<double, std::milli>(b1 - b0).count();
-    const double mem_mb = static_cast<double>(tree->get_byte_size()) / (1024.0 * 1024.0);
-
-    std::vector<double> times;
-    std::uint64_t checksum = 0;
-    std::vector<unsigned int> out;
-    for (const auto& item : extent_queries) {
-        const auto& queries = item.second;
-        for (int w = 0; w < opt.warmup; ++w) {
-            for (const auto& q : queries) sample(*tree, q, opt.extent_sample_size, out);
+    void record(const Options& opt, const char* method, const char* sweep,
+                const QueryBatch* batch, unsigned int t, int round, double build_ms,
+                std::size_t bytes, double query_us = 0, std::uint64_t samples = 0) {
+        if (!csv.is_open()) return;
+        csv << dataset_name(opt.dataset) << ',' << method << ',' << sweep << ',';
+        if (batch) {
+            csv << t << ',' << batch->extent << ',' << batch->queries.size() << ','
+                << batch->attempts << ",0x" << std::hex << batch->hash << std::dec << ','
+                << (opt.uniform_queries ? "uniform-nonempty" : "interval-left") << ',';
+        } else {
+            csv << ",,,,,,";
         }
-        double total_ms = 0.0;
-        for (int r = 0; r < opt.repeat; ++r) {
-            const auto q0 = Clock::now();
-            for (const auto& q : queries) {
-                sample(*tree, q, opt.extent_sample_size, out);
-                for (unsigned int id : out) checksum = mix_checksum(checksum, id);
-            }
-            const auto q1 = Clock::now();
-            total_ms += std::chrono::duration<double, std::milli>(q1 - q0).count();
+        csv << opt.alpha_scale << ',' << alpha_mean << ','
+            << (opt.fare_file.empty() ? "synthetic" : "fare") << ','
+            << build_ms << ',' << bytes << ',';
+        if (batch) csv << query_us;
+        csv << ',' << samples << ',' << round << ',' << (batch ? opt.warmup : 0)
+            << ',' << opt.repeat << ',';
+        if (batch) csv << 5489;
+        csv << ',';
+        if (batch && opt.uniform_queries) csv << double(batch->overlaps) / batch->queries.size();
+        csv << '\n';
+    }
+};
+
+void run_static(const Options& opt, const std::vector<Interval>& intervals,
+                const std::vector<double>& alpha, const std::vector<double>& beta,
+                const std::vector<QueryBatch>& batches, bool extent_sweep, StaticResults& results) {
+    const char* title = opt.build_only ? "construction" :
+                        extent_sweep ? "domain-extent sweep" : "sample-size sweep";
+    std::cout << "IOAS " << title << " | dataset=" << opt.dataset
+              << " (" << dataset_name(opt.dataset) << ") | n=" << intervals.size();
+    if (!opt.build_only) {
+        std::cout << " | queries=" << opt.queries;
+        if (extent_sweep) std::cout << " | t=" << opt.extent_sample_size;
+        else std::cout << " | extent=" << opt.extent;
+    }
+    if (!opt.fare_file.empty()) std::cout << " | alpha=normalized fares";
+    if (opt.alpha_scale != 1.0) std::cout << " | alpha_scale=" << opt.alpha_scale;
+    std::cout << '\n' << std::left << std::setw(42) << "Structure"
+              << std::right << std::setw(12) << "Build(ms)" << std::setw(12) << "Mem(MiB)";
+    if (opt.build_only) {
+        std::cout << "  Round\n";
+    } else {
+        if (extent_sweep) {
+            for (const auto& b : batches)
+                std::cout << std::setw(12) << ("e=" + compact_double(b.extent));
+        } else {
+            for (auto t : opt.sizes) std::cout << std::setw(12) << ("t=" + std::to_string(t));
         }
-        const double query_us =
-            queries.empty()
-                ? 0.0
-                : 1000.0 * total_ms /
-                      (static_cast<double>(std::max(1, opt.repeat)) *
-                       static_cast<double>(queries.size()));
-        times.push_back(query_us);
+        std::cout << "  Checksum\n";
     }
 
-    global_sink ^= checksum;
-    std::cout << std::left << std::setw(42) << name
-              << std::right << std::setw(12) << std::fixed << std::setprecision(2) << build_ms
-              << std::setw(12) << std::setprecision(2) << mem_mb;
-    for (double x : times) std::cout << std::setw(12) << std::setprecision(2) << x;
-    std::cout << "  0x" << std::hex << std::uppercase << checksum << std::dec << "\n";
+    auto measure = [&](const char* name, auto build) {
+        if (!opt.selected(name)) return;
+        for (int index = 0; index < (opt.build_only ? opt.repeat : 1); ++index) {
+            const auto start = Clock::now();
+            auto tree = build();
+            const double build_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            const std::size_t bytes = tree->get_byte_size();
+            std::cout << std::left << std::setw(42) << name << std::right << std::fixed
+                      << std::setprecision(2) << std::setw(12) << build_ms
+                      << std::setw(12) << (bytes / (1024.0 * 1024.0));
+            if (opt.build_only) {
+                results.record(opt, name, "build", nullptr, 0, index + 1, build_ms, bytes);
+                std::cout << "  " << index + 1 << '\n';
+                continue;
+            }
+
+            std::uint64_t checksum = 0;
+            std::vector<unsigned int> out;
+            const auto points = extent_sweep ? batches.size() : opt.sizes.size();
+            for (std::size_t i = 0; i < points; ++i) {
+                const auto& batch = batches[extent_sweep ? i : 0];
+                const auto t = extent_sweep ? opt.extent_sample_size : opt.sizes[i];
+                for (int w = 0; w < opt.warmup; ++w) {
+                    for (const auto& q : batch.queries) tree->sample(q, t, out);
+                }
+                double total_us = 0;
+                for (int r = 0; r < opt.repeat; ++r) {
+                    std::uint64_t samples = 0;
+                    const double ms = time_ms([&]() {
+                        for (const auto& q : batch.queries) {
+                            tree->sample(q, t, out);
+                            samples += out.size();
+                            for (auto id : out) checksum = mix_checksum(checksum, id);
+                        }
+                    });
+                    const double us = 1000 * ms / batch.queries.size();
+                    total_us += us;
+                    results.record(opt, name, extent_sweep ? "extent" : "sample_size",
+                                   &batch, t, r + 1, build_ms, bytes, us, samples);
+                }
+                std::cout << std::setw(12) << total_us / opt.repeat;
+            }
+            global_sink ^= checksum;
+            std::cout << "  0x" << std::hex << checksum << std::dec << '\n';
+        }
+    };
+
+    using namespace irs::indexes;
+    measure("Ours-UIRS", [&] { return std::make_unique<OursUIRS>(intervals); });
+    measure("Ours-WIRS", [&] { return std::make_unique<OursWIRS>(&intervals, &alpha); });
+    measure("Weighted-FIRAS", [&] {
+        return std::make_unique<irs::baselines::WeightedFiras>(intervals, alpha);
+    });
+    measure("Ours-IOAS-Pure", [&] { return std::make_unique<OursIOASPure>(&intervals); });
+    measure("Ours-IOAS", [&] { return std::make_unique<OursIOAS>(&intervals, &alpha, &beta); });
+    measure("Ours-Scan", [&] { return std::make_unique<OursSCAN>(&intervals, &alpha, &beta); });
+    measure("IT-Direct", [&] { return std::make_unique<ITDirect>(intervals, alpha, beta); });
+    if (results.csv.is_open()) results.csv.flush();
 }
 
 } // namespace
@@ -724,137 +904,28 @@ int main(int argc, char** argv) {
         }
         const Options opt = parse_options(argc, argv);
         unsigned int domain_size = 0;
-        const auto intervals = load_intervals(opt.dataset, domain_size);
-        const auto alpha = make_alpha(intervals.size());
-        const auto beta = make_beta(intervals);
-        const auto queries = make_queries(intervals, domain_size, opt.queries, opt.extent);
-
-        std::cout << "IOAS sample-size sweep | dataset=" << opt.dataset
-                  << " (" << dataset_name(opt.dataset) << ")"
-                  << " | n=" << intervals.size()
-                  << " | queries=" << queries.size()
-                  << " | extent=" << opt.extent << "\n";
-        std::cout << std::left << std::setw(42) << "Structure"
-                  << std::right << std::setw(12) << "Build(ms)"
-                  << std::setw(12) << "Mem(MB)";
-        for (unsigned int t : opt.sizes) std::cout << std::setw(12) << ("t=" + std::to_string(t));
-        std::cout << "  Checksum\n";
-
-        if (opt.show_uniform) {
-            benchmark_row<irs::indexes::OursUIRS>(
-                "Ours-UIRS", opt,
-                [&]() { return std::make_unique<irs::indexes::OursUIRS>(intervals); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, queries);
-        }
-
-        benchmark_row<irs::indexes::OursWIRS>(
-            "Ours-WIRS", opt,
-            [&]() { return std::make_unique<irs::indexes::OursWIRS>(&intervals, &alpha); },
-            [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                tree.sample(q, t, out);
-            }, queries);
-
-        if (opt.show_pure) {
-            benchmark_row<irs::indexes::OursIOASPure>(
-                "Ours-IOAS-Pure", opt,
-                [&]() { return std::make_unique<irs::indexes::OursIOASPure>(&intervals); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, queries);
-        }
-
-        benchmark_row<irs::indexes::OursIOAS>(
-            "Ours-IOAS", opt,
-            [&]() { return std::make_unique<irs::indexes::OursIOAS>(&intervals, &alpha, &beta); },
-            [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                tree.sample(q, t, out);
-            }, queries);
-
-        benchmark_row<irs::indexes::OursSCAN>(
-            "Ours-Scan", opt,
-            [&]() { return std::make_unique<irs::indexes::OursSCAN>(&intervals, &alpha, &beta); },
-            [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                tree.sample(q, t, out);
-            }, queries);
-
-        benchmark_row<irs::indexes::ITDirect>(
-            "IT-Direct", opt,
-            [&]() { return std::make_unique<irs::indexes::ITDirect>(intervals, alpha, beta); },
-            [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                tree.sample(q, t, out);
-            }, queries);
-
+        std::vector<double> alpha;
+        const auto intervals = load_intervals(opt, domain_size, alpha);
+        if (opt.fare_file.empty()) alpha = make_alpha(intervals.size(), opt.alpha_scale);
+        const bool need_beta = opt.run_dynamic || opt.selected("Ours-IOAS") ||
+                               opt.selected("IT-Direct") || opt.selected("Ours-Scan");
+        const auto beta = need_beta ? make_beta(intervals) : std::vector<double>{};
+        std::vector<QueryBatch> primary;
+        if (!opt.build_only) primary.push_back(make_queries(intervals, domain_size, opt, opt.extent));
+        StaticResults results(opt, alpha);
+        run_static(opt, intervals, alpha, beta, primary, false, results);
         if (opt.run_extent_sweep) {
-            std::vector<std::pair<double, std::vector<Query>>> extent_queries;
-            extent_queries.reserve(opt.extent_values.size());
+            std::vector<QueryBatch> batches;
             for (double e : opt.extent_values) {
-                extent_queries.push_back({e, make_queries(intervals, domain_size, opt.queries, e)});
+                if (e == opt.extent) batches.push_back(primary.front());
+                else batches.push_back(make_queries(intervals, domain_size, opt, e));
             }
-
-            std::cout << "\nIOAS domain-extent sweep | dataset=" << opt.dataset
-                      << " (" << dataset_name(opt.dataset) << ")"
-                      << " | n=" << intervals.size()
-                      << " | queries=" << opt.queries
-                      << " | t=" << opt.extent_sample_size << "\n";
-            std::cout << std::left << std::setw(42) << "Structure"
-                      << std::right << std::setw(12) << "Build(ms)"
-                      << std::setw(12) << "Mem(MB)";
-            for (double e : opt.extent_values) std::cout << std::setw(12) << ("e=" + compact_double(e));
-            std::cout << "  Checksum\n";
-
-            if (opt.show_uniform) {
-                benchmark_extent_row<irs::indexes::OursUIRS>(
-                    "Ours-UIRS", opt,
-                    [&]() { return std::make_unique<irs::indexes::OursUIRS>(intervals); },
-                    [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                        tree.sample(q, t, out);
-                    }, extent_queries);
-            }
-
-            benchmark_extent_row<irs::indexes::OursWIRS>(
-                "Ours-WIRS", opt,
-                [&]() { return std::make_unique<irs::indexes::OursWIRS>(&intervals, &alpha); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, extent_queries);
-
-            if (opt.show_pure) {
-                benchmark_extent_row<irs::indexes::OursIOASPure>(
-                    "Ours-IOAS-Pure", opt,
-                    [&]() { return std::make_unique<irs::indexes::OursIOASPure>(&intervals); },
-                    [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                        tree.sample(q, t, out);
-                    }, extent_queries);
-            }
-
-            benchmark_extent_row<irs::indexes::OursIOAS>(
-                "Ours-IOAS", opt,
-                [&]() { return std::make_unique<irs::indexes::OursIOAS>(&intervals, &alpha, &beta); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, extent_queries);
-
-            benchmark_extent_row<irs::indexes::OursSCAN>(
-                "Ours-Scan", opt,
-                [&]() { return std::make_unique<irs::indexes::OursSCAN>(&intervals, &alpha, &beta); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, extent_queries);
-
-            benchmark_extent_row<irs::indexes::ITDirect>(
-                "IT-Direct", opt,
-                [&]() { return std::make_unique<irs::indexes::ITDirect>(intervals, alpha, beta); },
-                [](auto& tree, const Query& q, unsigned int t, auto& out) {
-                    tree.sample(q, t, out);
-                }, extent_queries);
+            std::cout << '\n';
+            run_static(opt, intervals, alpha, beta, batches, true, results);
         }
-
         if (opt.run_dynamic) {
-            run_dynamic_workload(opt, intervals, alpha, beta, queries);
+            run_dynamic_workload(opt, intervals, alpha, beta, primary.front().queries);
         }
-
         std::cout << "GLOBAL_SINK=" << global_sink << "\n";
         return 0;
     } catch (const std::exception& e) {

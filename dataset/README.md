@@ -96,11 +96,44 @@ the two columns as `renfe.csv`.
 
 ### Taxis
 
-Use the 2009 yellow taxi trips from the
-[New York City Taxi and Limousine Commission](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page).
-For each trip, subtract `2009-01-01 00:00:00` from `Trip_Pickup_DateTime`
-and `Trip_Dropoff_DateTime` without converting time zones. Write the two
-offsets in whole seconds to `taxi.csv`.
+Download the twelve 2009 Yellow Taxi Parquet files from the
+[New York City Taxi and Limousine Commission](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
+into one directory. Keep the names `yellow_tripdata_2009-01.parquet`
+through `yellow_tripdata_2009-12.parquet`. Run the following commands from
+the repository root. Only the converter and its tests require PyArrow.
+
+```bash
+python3 -m pip install pyarrow
+python3 scripts/prepare_taxi_fares.py --input-dir /path/to/tlc --output-dir dataset
+```
+
+The [converter](../scripts/prepare_taxi_fares.py) streams the files in
+calendar order and preserves each file's row order. It converts
+`Trip_Pickup_DateTime` and `Trip_Dropoff_DateTime` to whole seconds since
+`2009-01-01 00:00:00` without converting time zones. It drops rows with
+`start >= end` and keeps duplicate intervals and trips that end in 2010.
+It writes two headerless files from the same retained rows.
+
+| File | Fields | Purpose |
+| --- | --- | --- |
+| `taxi.csv` | `start,end` | Taxis intervals for all experiments |
+| `taxi.fare.csv` | `start,end,fare` | Original endpoints and raw `Fare_Amt` for Figure 7(b) |
+
+The converter refuses to overwrite either file. If you already have
+`dataset/taxi.csv`, append `--verify-existing` to the conversion command.
+It checks every retained endpoint pair in sequence and writes only the
+fare file. Equal endpoint pairs cannot distinguish duplicate trips, so keep
+their original order. The experimental snapshot retained 170,099,643 of
+170,896,055 rows with a mean fare of approximately 9.89611347.
+
+For Figure 7(b), pass `--dataset=4 --fare-file=../dataset/taxi.fare.csv`
+when running `benchmark_ioas` from `performance/`. The benchmark divides each fare by
+twice the mean over all retained trips, giving a mean α of 0.5. IOAS keeps
+β = 1 / (end − start). Weighted IRS uses α alone. Leave fares unscaled
+during preparation.
+
+Run `python3 correctness_test/test_prepare_taxi_fares.py` from the repository
+root to test the converter with temporary synthetic files.
 
 ## Data attribution and terms
 

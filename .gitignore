@@ -1,5 +1,6 @@
 # Executables and local builds
 /correctness_test/test_sampling_correctness
+/correctness_test/test_weighted_firas
 /performance/benchmark_ioas
 *.exe
 *.o
@@ -12,6 +13,9 @@
 /dataset/BTC.csv
 /dataset/renfe.csv
 /dataset/taxi.csv
+/dataset/taxi.fare.csv
+/dataset/*.parquet
+__pycache__/
 /dataset/*.zip
 /dataset/*.gz
 *.log
